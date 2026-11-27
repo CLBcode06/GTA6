@@ -1,0 +1,2157 @@
+//! Host descriptor heaps behind the title's shader-visible heaps (decision
+//! 0007, step 3). Translated shaders index the heaps directly at the
+//! title's descriptor positions, so each host heap keeps the title heap's
+//! order: slot `i` is made from what the title wrote at slot `i`, when it
+//! writes it (view creation and descriptor copies) and again when a draw
+//! reads it through a table and finds the slot changed.
+
+use std::sync::Mutex;
+
+use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::*;
+
+use super::{VIEW_TAG, View, view, view_at};
+use crate::host::{Host, host};
+
+/// What a mirrored host descriptor slot (`0..count`) currently holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SlotState {
+    /// Default null descriptor (`null_view` or `null_sampler`).
+    Null,
+    /// Typed null descriptor made for DXIL `ResourceProperties`.
+    TypedNull(u32, u32),
+    /// Made from a view record `(index, generation)` (`generation >= 1`).
+    View(u64),
+}
+
+/// A null descriptor description derived from a shader's DXIL
+/// `ResourceProperties` annotation.
+#[derive(Clone, Copy)]
+pub(crate) enum NullDesc {
+    Srv(D3D12_SHADER_RESOURCE_VIEW_DESC),
+    Uav(D3D12_UNORDERED_ACCESS_VIEW_DESC),
+    Cbv,
+}
+
+impl std::fmt::Debug for NullDesc {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            NullDesc::Srv(d) => write!(f, "Srv(dim={}, fmt={})", d.ViewDimension.0, d.Format.0),
+            NullDesc::Uav(d) => write!(f, "Uav(dim={}, fmt={})", d.ViewDimension.0, d.Format.0),
+            NullDesc::Cbv => write!(f, "Cbv"),
+        }
+    }
+}
+
+pub(crate) struct HostHeap {
+    pub(crate) heap: ID3D12DescriptorHeap,
+    cpu: usize,
+    step: u32,
+    /// Slots mirroring the title's; view heaps have `dynamic` more.
+    count: u32,
+    /// Dynamic slots past `count` (none in sampler heaps): [`DYNAMIC`]
+    /// where the host takes them, else [`MIN_DYNAMIC`].
+    dynamic: u32,
+    sampler: bool,
+    /// What each mirrored slot was last made from.
+    made: Mutex<Vec<SlotState>>,
+    /// The host resource each slot views, held while the slot does: shaders
+    /// index heaps directly, so a slot the title has not rewritten since it
+    /// released the resource may still be read, and a freed host resource
+    /// read there is a GPU page fault (the console reads stale memory).
+    kept: Mutex<Vec<Option<ID3D12Resource>>>,
+    /// Where the search for free dynamic slots starts, and which are taken
+    /// (by lists not yet reset).
+    next: Mutex<(u32, Vec<bool>)>,
+    /// The title's first descriptor, for the slot order of [`HeapData`].
+    start: u64,
+    /// The heap's descriptors as console-shaped dwords, for shaders that
+    /// compute sizes from descriptor bits: made on first use.
+    data: Mutex<Option<HeapData>>,
+}
+
+/// A heap's descriptors as the console's eight dwords per slot, in host
+/// memory a shader reads as a raw buffer (the console's own code computes
+/// image sizes and buffer counts from these bits, and a program whose slot
+/// address is computed at runtime has no compile-time view to rebuild them
+/// from). Slots no view names read zero.
+struct HeapData {
+    _buffer: ID3D12Resource,
+    gpu: u64,
+    data: usize,
+}
+
+/// Host heaps' GPU ranges (start, bytes, bytes per slot, sampler), for
+/// device-removed reports: a shader indexing a heap past its end faults.
+static GPU_RANGES: Mutex<Vec<(u64, u64, u64, bool)>> = Mutex::new(Vec::new());
+
+/// For device-removed reports: where host GPU address `va` lies against
+/// the host descriptor heaps.
+pub(crate) fn near_heaps(va: u64) -> String {
+    let ranges = GPU_RANGES.lock().unwrap_or_else(|e| e.into_inner());
+    let mut text = String::new();
+    for &(start, bytes, step, sampler) in ranges.iter() {
+        let kind = if sampler { "sampler" } else { "view" };
+        let place = if va < start {
+            format!("{:#x} below", start - va)
+        } else if va < start + bytes {
+            format!("inside, slot {}", (va - start) / step)
+        } else {
+            format!("{:#x} past its end (slot {})", va - start - bytes, (va - start) / step)
+        };
+        text.push_str(&format!("; {kind} heap {start:#x}+{bytes:#x}: {place}"));
+    }
+    text
+}
+
+/// The host's limit for shader-visible view heaps on every resource
+/// binding tier, unless the device reports a larger one
+/// ([`max_view_heap`]). NVIDIA creates a larger heap without an error,
+/// but the runtime refuses it (debug layer #645) and the device is removed
+/// once it is used (upstream #735).
+const PORTABLE_VIEWS: u32 = 1_000_000;
+
+/// The largest shader-visible view heap the device takes: what
+/// `D3D12_OPTIONS19` reports (Agility runtimes), else [`PORTABLE_VIEWS`].
+fn max_view_heap(host: &Host) -> u32 {
+    let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS19::default();
+    // SAFETY: the query writes its own structure of the given size.
+    let asked = unsafe {
+        host.device.CheckFeatureSupport(
+            D3D12_FEATURE_D3D12_OPTIONS19,
+            (&raw mut options).cast(),
+            size_of_val(&options) as u32,
+        )
+    };
+    match asked {
+        Ok(()) => options.MaxViewDescriptorHeapSize.max(PORTABLE_VIEWS),
+        Err(_) => PORTABLE_VIEWS,
+    }
+}
+
+/// The view heaps to try for `count` title slots on a device that takes
+/// `limit` views, in order: (heap size, title slots, dynamic slots). The
+/// larger dynamic range where it fits on top of every title slot, else the
+/// smaller one, else the title's slots are cut so that the smaller one
+/// still fits (shortcut: descriptors past the host's limit are left out; a
+/// title that reaches them needs remapping). None is over `limit`.
+fn view_heap_sizes(count: u32, limit: u32) -> Vec<(u32, u32, u32)> {
+    let mut sizes: Vec<(u32, u32, u32)> = [DYNAMIC, MIN_DYNAMIC]
+        .into_iter()
+        .filter_map(|extra| {
+            let size = count.checked_add(extra)?;
+            (size <= limit).then_some((size, count, extra))
+        })
+        .collect();
+    if count.saturating_add(MIN_DYNAMIC) > limit {
+        // The title's slots are cut at the host's limit: give up the title
+        // slots it cannot reach anyway before giving up the dynamic range
+        // (2^16 ran out seconds into the world, #59).
+        if limit >= DYNAMIC {
+            sizes.push((limit, limit - DYNAMIC, DYNAMIC));
+        }
+        sizes.push((limit, limit.saturating_sub(MIN_DYNAMIC), MIN_DYNAMIC));
+    }
+    sizes
+}
+
+/// Slots past the title's in a view heap, for tables a draw needs made
+/// afresh (constant buffers copied per draw). A list holds the slots it
+/// took until it is reset (its submissions have run) or released.
+/// 2^16 ran out seconds into the world (every world run on an RX 9070 XT,
+/// each a device removal shortly after; #59).
+const DYNAMIC: u32 = 1 << 18;
+
+/// The dynamic slots of a heap whose host would not take [`DYNAMIC`] more
+/// (a capped heap, NVIDIA): the title's slots keep their room first.
+const MIN_DYNAMIC: u32 = 1 << 16;
+
+impl HostHeap {
+    pub(crate) fn new(sampler: bool, count: u32, start: u64) -> Option<Self> {
+        let host = host()?;
+        let kind = if sampler {
+            D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER
+        } else {
+            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV
+        };
+        let make = |count: u32| -> windows::core::Result<ID3D12DescriptorHeap> {
+            // SAFETY: plain heap creation.
+            unsafe {
+                host.device
+                    .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                        Type: kind,
+                        NumDescriptors: count,
+                        Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                        NodeMask: 0,
+                    })
+            }
+        };
+        // Plan view heaps against the host's limit before creating them.
+        let (heap, count, extra) = if sampler {
+            match make(count) {
+                Ok(heap) => (heap, count, 0),
+                Err(e) => {
+                    tracing::warn!(error = %e, count, sampler, "no host descriptor heap");
+                    return None;
+                }
+            }
+        } else {
+            let limit = max_view_heap(host);
+            let mut tried = view_heap_sizes(count, limit).into_iter();
+            // Never empty: the last size fits limit by construction.
+            let (size, titles, extra) = tried.next()?;
+            let mut made = make(size).map(|heap| (heap, titles, extra));
+            for (size, titles, extra) in tried {
+                if made.is_ok() {
+                    break;
+                }
+                made = make(size).map(|heap| (heap, titles, extra));
+            }
+            if let Ok((_, titles, extra)) = &made
+                && *titles < count
+            {
+                tracing::warn!(count, limit, "host view heap capped at {}", titles + extra);
+            }
+            match made {
+                Ok(made) => made,
+                Err(e) => {
+                    tracing::warn!(error = %e, count, sampler, "no host descriptor heap");
+                    return None;
+                }
+            }
+        };
+        // SAFETY: a live heap.
+        let (cpu, step) = unsafe {
+            (
+                heap.GetCPUDescriptorHandleForHeapStart().ptr,
+                host.device.GetDescriptorHandleIncrementSize(kind),
+            )
+        };
+        tracing::debug!(count, sampler, "host descriptor heap");
+        // SAFETY: a live shader-visible heap.
+        let gpu = unsafe { heap.GetGPUDescriptorHandleForHeapStart().ptr };
+        GPU_RANGES.lock().unwrap_or_else(|e| e.into_inner()).push((
+            gpu,
+            u64::from(count + extra) * u64::from(step),
+            u64::from(step),
+            sampler,
+        ));
+        let h = HostHeap {
+            heap,
+            cpu,
+            step,
+            count,
+            dynamic: extra,
+            sampler,
+            made: Mutex::new(vec![SlotState::Null; count as usize]),
+            kept: Mutex::new(vec![None; (count + extra) as usize]),
+            next: Mutex::new((0, vec![false; extra as usize])),
+            start,
+            data: Mutex::new(None),
+        };
+        // A slot never written is undefined: shaders reading one (a slot
+        // the title wrote in a way we do not know, or a table entry no
+        // used-resource entry names) read a wild address. Every slot starts
+        // null instead.
+        let started = std::time::Instant::now();
+        if let Err(e) = h.fill_null(kind, count + extra) {
+            tracing::warn!(error = %e, "host descriptor heap not made null");
+        }
+        tracing::debug!(ms = started.elapsed().as_millis(), "host descriptor heap made null");
+        Some(h)
+    }
+
+    /// Makes the first `total` slots null: one null slot in a CPU-side heap,
+    /// doubled by copies to a block, the block copied over the heap.
+    fn fill_null(&self, kind: D3D12_DESCRIPTOR_HEAP_TYPE, total: u32) -> windows::core::Result<()> {
+        const BLOCK: u32 = 1 << 16;
+        let Some(host) = host() else { return Ok(()) };
+        // SAFETY: plain heap creation and copies inside live heaps.
+        unsafe {
+            let block: ID3D12DescriptorHeap =
+                host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: kind,
+                    NumDescriptors: BLOCK,
+                    ..Default::default()
+                })?;
+            let start = block.GetCPUDescriptorHandleForHeapStart();
+            let at = |i: u32| D3D12_CPU_DESCRIPTOR_HANDLE {
+                ptr: start.ptr + (i * self.step) as usize,
+            };
+            if self.sampler {
+                null_sampler(start);
+            } else {
+                null_view(start);
+            }
+            let mut filled = 1;
+            while filled < BLOCK {
+                let n = filled.min(BLOCK - filled);
+                host.device.CopyDescriptorsSimple(n, at(filled), start, kind);
+                filled += n;
+            }
+            let mut done = 0;
+            while done < total {
+                let n = BLOCK.min(total - done);
+                host.device.CopyDescriptorsSimple(n, self.cpu(done), start, kind);
+                done += n;
+            }
+        }
+        Ok(())
+    }
+
+    /// A plain point sampler at slot `index`, for sampler slots without a
+    /// view.
+    fn null_sampler(&self, index: u32) {
+        null_sampler(self.cpu(index));
+    }
+}
+
+impl HeapData {
+    /// Writes slot `index`'s console dwords (zeros without a view).
+    fn write(&self, index: u32, view: Option<&View>) {
+        let words = view.map_or([0u32; 8], console_words);
+        // SAFETY: the buffer covers every slot of the heap, mapped for
+        // writing; 32 bytes per slot.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                words.as_ptr().cast::<u8>(),
+                (self.data as *mut u8).add(index as usize * 32),
+                32,
+            )
+        }
+    }
+}
+
+/// One descriptor slot as the console's eight dwords, as far as the host
+/// view tells them, in the places the emitter rebuilds them from
+/// `getDimensions`: an image's width - 1 (dword 1 bits 30-31 and dword 2
+/// bits 0-13), height - 1 (dword 2 bits 14-29), identity swizzle with the
+/// last level at 16 and the type at 28 (dword 3), depth or layers - 1
+/// (dword 4); a buffer's record count (dword 2). The console's addresses
+/// and formats have no host value and read zero, as in the emitter.
+fn console_words(view: &View) -> [u32; 8] {
+    let mut w = [0u32; 8];
+    let (r, words) = match *view {
+        View::Shader(r, Some(words)) => (r, words),
+        // A counter's view: the resource the shader reads is not its own.
+        View::Unordered(r, _, Some(words)) => (r, words),
+        _ => return w,
+    };
+    let this = r as crate::object::This;
+    let uav = matches!(*view, View::Unordered(..));
+    if words[1] == 1 {
+        // A buffer: its record count, as `getDimensions` gives it.
+        let element = if uav {
+            let desc = uav_desc(&words);
+            // SAFETY: a buffer view's union member.
+            let b = unsafe { desc.Anonymous.Buffer };
+            if b.StructureByteStride > 0 {
+                u64::from(b.StructureByteStride)
+            } else if b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0 {
+                4
+            } else {
+                crate::resource::element(desc.Format.0 as u32).map_or(4, |(bytes, _)| bytes)
+            }
+        } else {
+            element_size(&srv_desc(&words))
+        }
+        .max(1);
+        if let Some((_, len)) = buffer_range(view) {
+            w[2] = (len / element) as u32;
+        }
+        // The element stride, at the console's dword 1 bits 16-29: a program
+        // that loads a structured buffer at a computed descriptor address
+        // reads it from here.
+        w[1] = (element.min(0x3FFF) as u32) << 16;
+        return w;
+    }
+    let Some((_, res)) = crate::resource::texture_memory(this) else {
+        return w;
+    };
+    // Console image type, first mip level, layer count and levels of the
+    // view (a UAV always has one level).
+    let (ty, mip, layers, levels) = if uav {
+        let desc = uav_desc(&words);
+        // SAFETY: each union member read is the one `ViewDimension` names.
+        unsafe {
+            match desc.ViewDimension {
+                D3D12_UAV_DIMENSION_TEXTURE1D => {
+                    let t = desc.Anonymous.Texture1D;
+                    (8, t.MipSlice, 1, 1)
+                }
+                D3D12_UAV_DIMENSION_TEXTURE1DARRAY => {
+                    let t = desc.Anonymous.Texture1DArray;
+                    (12, t.MipSlice, t.ArraySize, 1)
+                }
+                D3D12_UAV_DIMENSION_TEXTURE3D => {
+                    let t = desc.Anonymous.Texture3D;
+                    (10, t.MipSlice, 1, 1)
+                }
+                D3D12_UAV_DIMENSION_TEXTURE2DARRAY => {
+                    let t = desc.Anonymous.Texture2DArray;
+                    (13, t.MipSlice, t.ArraySize, 1)
+                }
+                _ => {
+                    let t = desc.Anonymous.Texture2D;
+                    (9, t.MipSlice, 1, 1)
+                }
+            }
+        }
+    } else {
+        let desc = srv_desc(&words);
+        // SAFETY: each union member read is the one `ViewDimension` names.
+        unsafe {
+            match desc.ViewDimension {
+                D3D12_SRV_DIMENSION_TEXTURE1D => {
+                    let t = desc.Anonymous.Texture1D;
+                    (8, t.MostDetailedMip, 1, t.MipLevels)
+                }
+                D3D12_SRV_DIMENSION_TEXTURE1DARRAY => {
+                    let t = desc.Anonymous.Texture1DArray;
+                    (12, t.MostDetailedMip, t.ArraySize, t.MipLevels)
+                }
+                D3D12_SRV_DIMENSION_TEXTURE3D => {
+                    let t = desc.Anonymous.Texture3D;
+                    (10, t.MostDetailedMip, 1, t.MipLevels)
+                }
+                D3D12_SRV_DIMENSION_TEXTURE2DARRAY => {
+                    let t = desc.Anonymous.Texture2DArray;
+                    (13, t.MostDetailedMip, t.ArraySize, t.MipLevels)
+                }
+                D3D12_SRV_DIMENSION_TEXTURECUBE => {
+                    let t = desc.Anonymous.TextureCube;
+                    (11, t.MostDetailedMip, 6, t.MipLevels)
+                }
+                D3D12_SRV_DIMENSION_TEXTURECUBEARRAY => {
+                    let t = desc.Anonymous.TextureCubeArray;
+                    (14, t.MostDetailedMip, t.NumCubes * 6, t.MipLevels)
+                }
+                _ => {
+                    let t = desc.Anonymous.Texture2D;
+                    (9, t.MostDetailedMip, 1, t.MipLevels)
+                }
+            }
+        }
+    };
+    let width = (res.width as u32).max(1) >> mip.min(31);
+    let height = res.height.max(1) >> mip.min(31);
+    let depth = if ty == 13 || ty == 12 || ty == 14 {
+        layers.max(1)
+    } else {
+        (res.depth_or_array_size as u32).max(1) >> if ty == 10 { mip.min(31) } else { 0 }
+    };
+    let less = |x: u32| x.max(1) - 1;
+    w[1] = (less(width) & 3) << 30;
+    w[2] = ((less(width) >> 2) & 0x3FFF) | (less(height) << 14);
+    w[3] = 0xFAC | (less(levels) << 16) | (ty << 28);
+    w[4] = less(depth);
+    w
+}
+
+/// A plain point sampler at `at`.
+fn null_sampler(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    let Some(host) = host() else { return };
+    let desc = D3D12_SAMPLER_DESC {
+        Filter: D3D12_FILTER_MIN_MAG_MIP_POINT,
+        AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        MaxAnisotropy: 1,
+        ComparisonFunc: D3D12_COMPARISON_FUNC_NEVER,
+        ..Default::default()
+    };
+    // SAFETY: a slot of a sampler heap of ours.
+    unsafe { host.device.CreateSampler(&desc, at) };
+}
+
+impl HostHeap {
+    /// `n` consecutive free dynamic slots (view heaps only), taken until
+    /// [`HostHeap::release`]: the first's index.
+    pub(crate) fn dynamic(&self, n: u32) -> Option<u32> {
+        if self.sampler || n == 0 || n > self.dynamic {
+            return None;
+        }
+        let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+        let (next, taken) = &mut *guard;
+        let n = n as usize;
+        // Search from `next` on, then from the start.
+        let starts = (*next as usize..self.dynamic as usize).chain(0..*next as usize);
+        let mut run = 0;
+        let mut found = None;
+        let mut last = usize::MAX;
+        for at in starts {
+            // A run cannot wrap past the end.
+            if at != last.wrapping_add(1) {
+                run = 0;
+            }
+            last = at;
+            run = if taken[at] { 0 } else { run + 1 };
+            if run == n {
+                found = Some(at + 1 - n);
+                break;
+            }
+        }
+        let Some(first) = found else {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| tracing::warn!(n, "no free dynamic descriptor slots: a table is not made"));
+            return None;
+        };
+        taken[first..first + n].fill(true);
+        *next = ((first + n) % self.dynamic as usize) as u32;
+        Some(self.count + first as u32)
+    }
+
+    /// The title slots this heap has host slots for; fewer than the title's
+    /// when the host caps its size.
+    pub(crate) fn count(&self) -> u32 {
+        self.count
+    }
+
+    /// Gives back `n` dynamic slots from `first` (an index [`dynamic`]
+    /// returned).
+    ///
+    /// [`dynamic`]: HostHeap::dynamic
+    pub(crate) fn release(&self, first: u32, n: u32) {
+        let Some(at) = first.checked_sub(self.count) else {
+            return;
+        };
+        let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+        let end = (at + n).min(self.dynamic) as usize;
+        if let Some(slots) = guard.1.get_mut(at as usize..end) {
+            slots.fill(false);
+        }
+    }
+
+    /// Makes slot `index` (a dynamic one) from `view`; a typed null (or a null
+    /// matching `view`) if the host cannot.
+    pub(crate) fn make_at(&self, index: u32, view: &View, null_props: Option<(u32, u32)>) {
+        let kept = make(view, self.cpu(index));
+        if kept.is_none() && !self.sampler {
+            match null_props.and_then(null_desc_for_props) {
+                Some(desc) => write_null(&desc, self.cpu(index)),
+                None => null_for(view, self.cpu(index)),
+            }
+        }
+        self.keep(index, kept.flatten());
+    }
+
+    /// Makes slot `index` read nothing: a null view, or a plain sampler.
+    pub(crate) fn make_null(&self, index: u32) {
+        if self.sampler {
+            self.null_sampler(index);
+        } else {
+            null_view(self.cpu(index));
+        }
+        self.keep(index, None);
+    }
+
+    /// Makes slot `index` a typed null descriptor matching a shader's
+    /// annotation (view heaps only; sampler heaps get a plain sampler).
+    pub(crate) fn make_typed_null(&self, index: u32, desc: &NullDesc) {
+        if self.sampler {
+            self.null_sampler(index);
+        } else {
+            write_null(desc, self.cpu(index));
+        }
+        self.keep(index, None);
+    }
+
+    /// Slot `index` now views `resource` (or nothing of the host's).
+    fn keep(&self, index: u32, resource: Option<ID3D12Resource>) {
+        let mut kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(slot) = kept.get_mut(index as usize) {
+            *slot = resource;
+        }
+    }
+
+    /// Makes slot `index` (a dynamic one) a constant buffer view of host
+    /// memory (the list's own, which it holds).
+    pub(crate) fn constant_at(&self, index: u32, gpu: u64, size: u32) {
+        self.keep(index, None);
+        let Some(host) = host() else { return };
+        let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
+            BufferLocation: gpu,
+            SizeInBytes: size.next_multiple_of(256),
+        };
+        // SAFETY: a slot of our heap; the memory is the caller's.
+        unsafe {
+            host.device
+                .CreateConstantBufferView(Some(&desc), self.cpu(index))
+        };
+    }
+
+    fn cpu(&self, index: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: self.cpu + index as usize * self.step as usize,
+        }
+    }
+
+    /// Makes host slot `index` from the record the title has at `handle`
+    /// if it changed since, and returns the view recorded there. Buffer
+    /// views are made only for draws (`for_draw`), which also copy their
+    /// data: a host copy of a buffer is made on first use.
+    pub(crate) fn mirror(&self, index: u32, handle: u64, for_draw: bool) -> Option<View> {
+        self.mirror_slot(index, handle, for_draw, None)
+    }
+
+    /// As [`HostHeap::mirror`] for a draw or dispatch, placing a typed null
+    /// descriptor matching `null_props` when the title slot has no view (or its
+    /// view cannot be made on the host).
+    pub(crate) fn mirror_for_draw(
+        &self,
+        index: u32,
+        handle: u64,
+        null_props: Option<(u32, u32)>,
+    ) -> Option<View> {
+        self.mirror_slot(index, handle, true, null_props)
+    }
+
+    fn mirror_slot(
+        &self,
+        index: u32,
+        handle: u64,
+        for_draw: bool,
+        null_props: Option<(u32, u32)>,
+    ) -> Option<View> {
+        if index >= self.count {
+            // Diagnostic (NVIDIA heap cap): the highest title slot past the
+            // host heap seen so far.
+            static HIGHEST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if HIGHEST.fetch_max(index, std::sync::atomic::Ordering::Relaxed) < index {
+                tracing::warn!(
+                    index,
+                    count = self.count,
+                    for_draw,
+                    "title slot past the host heap"
+                );
+            }
+            return None;
+        }
+        // SAFETY: the handle is a descriptor slot in title memory.
+        let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+        // Generations start at 1, so a made slot's key is never 0.
+        let key = u64::from(generation) << 32 | u64::from(i);
+        let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
+        let view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
+        let Some(view) = view else {
+            // Not a view of ours (never written, or of a resource the
+            // title released): a typed null when the shader annotates the slot,
+            // otherwise the default null descriptor.
+            if !self.sampler
+                && let Some(props) = null_props
+                && let Some(desc) = null_desc_for_props(props)
+            {
+                let want = SlotState::TypedNull(props.0, props.1);
+                if made[index as usize] != want {
+                    made[index as usize] = want;
+                    self.make_typed_null(index, &desc);
+                }
+                return None;
+            }
+            if made[index as usize] != SlotState::Null {
+                made[index as usize] = SlotState::Null;
+                self.make_null(index);
+            }
+            self.write_data(index, None);
+            return None;
+        };
+        let want = SlotState::View(key);
+        if made[index as usize] != want {
+            let later = !for_draw && view.is_buffer();
+            made[index as usize] = if later { SlotState::Null } else { want };
+            let kept = if later {
+                None
+            } else {
+                make(&view, self.cpu(index))
+            };
+            if kept.is_none() && !self.sampler {
+                match null_props.and_then(null_desc_for_props) {
+                    Some(desc) => write_null(&desc, self.cpu(index)),
+                    None => null_for(&view, self.cpu(index)),
+                }
+            }
+            self.keep(index, kept.flatten());
+        }
+        self.write_data(index, Some(&view));
+        Some(view)
+    }
+
+    /// The heap's descriptors as console-shaped dwords in host memory the
+    /// shader reads as a raw buffer (made on first use; a sampler heap has
+    /// none). Slots the title has not written read zeros.
+    pub(crate) fn data(&self) -> Option<u64> {
+        if self.sampler {
+            return None;
+        }
+        let mut data = self.data.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(d) = data.as_ref() {
+            return Some(d.gpu);
+        }
+        let host = host()?;
+        let (buffer, at) = host.upload_buffer(u64::from(self.count) * 32)?;
+        // SAFETY: a live upload buffer mapped for its whole size.
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        let d = HeapData {
+            _buffer: buffer,
+            gpu,
+            data: at as usize,
+        };
+        for i in 0..self.count {
+            let view = view(self.start + u64::from(i) * 32);
+            d.write(i, view.as_ref());
+        }
+        *data = Some(d);
+        Some(gpu)
+    }
+
+    /// Keeps the console dwords of slot `index` up with the view there.
+    fn write_data(&self, index: u32, view: Option<&View>) {
+        let data = self.data.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(d) = data.as_ref() {
+            d.write(index, view);
+        }
+    }
+    /// The view host slot `index` was made from, in a few words, with the
+    /// title and host addresses of a buffer view (diagnostics). "null" for
+    /// a slot never made or left null.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn describe_slot(&self, index: u32) -> Option<String> {
+        let state = *self
+            .made
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(index as usize)?;
+        let key = match state {
+            SlotState::Null => return Some("null".into()),
+            SlotState::TypedNull(p0, p1) => return Some(format!("null ({p0:#x}, {p1:#x})")),
+            SlotState::View(key) => key,
+        };
+        let view = view_at(key as u32, (key >> 32) as u32)?;
+        let mut text: String = format!("{view:?}").chars().take(120).collect();
+        if let Some((address, len)) = buffer_range(&view) {
+            let host = crate::shadow::find(address, len.max(1)).map(|s| s.gpu(address));
+            text.push_str(&format!(" title {address:#x}+{len:#x} host {host:#x?}"));
+        }
+        Some(text)
+    }
+}
+
+/// Logs `what` the first time it happens.
+macro_rules! once {
+    ($($arg:tt)*) => {{
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| tracing::warn!($($arg)*));
+    }};
+}
+
+/// A view description from its words, with the format as the host has it.
+fn srv_desc(words: &[u32; 10]) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
+    let mut words = *words;
+    words[0] = crate::resource::pc_format(words[0]);
+    // SAFETY: 40 bytes in the host's layout.
+    unsafe {
+        std::ptr::from_ref(&words)
+            .cast::<D3D12_SHADER_RESOURCE_VIEW_DESC>()
+            .read_unaligned()
+    }
+}
+
+fn uav_desc(words: &[u32; 10]) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
+    let mut words = *words;
+    words[0] = crate::resource::pc_format(words[0]);
+    // SAFETY: 40 bytes in the host's layout.
+    unsafe {
+        std::ptr::from_ref(&words)
+            .cast::<D3D12_UNORDERED_ACCESS_VIEW_DESC>()
+            .read_unaligned()
+    }
+}
+
+/// A buffer view of title memory at `address` on its host copy: the first
+/// element moves by the copy's offset.
+/// Bytes per element of a buffer view.
+fn element_size(desc: &D3D12_SHADER_RESOURCE_VIEW_DESC) -> u64 {
+    // SAFETY: a buffer view's union member.
+    let buffer = unsafe { desc.Anonymous.Buffer };
+    if buffer.StructureByteStride > 0 {
+        u64::from(buffer.StructureByteStride)
+    } else if buffer.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0 {
+        4
+    } else {
+        crate::resource::element(desc.Format.0 as u32).map_or(0, |(bytes, _)| bytes)
+    }
+}
+
+/// The title memory a buffer shader or unordered access view reads: its
+/// address and length.
+pub(crate) fn buffer_range(view: &View) -> Option<(u64, u64)> {
+    let (base, words): (u64, &[u32; 10]) = match view {
+        View::Shader(r, Some(desc)) => (
+            crate::resource::buffer_bytes(*r as crate::object::This)?.0 as u64,
+            desc,
+        ),
+        View::Placed(false, resource, desc) if resource[0] == 1 => (
+            u64::from(desc[10]) | u64::from(desc[11]) << 32,
+            desc[..10].try_into().ok()?,
+        ),
+        View::Unordered(r, _, Some(desc)) => {
+            let base = crate::resource::buffer_bytes(*r as crate::object::This)?.0 as u64;
+            return unordered_range(base, desc);
+        }
+        View::Placed(true, resource, desc) if resource[0] == 1 => {
+            let base = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+            return unordered_range(base, desc[..10].try_into().ok()?);
+        }
+        _ => return None,
+    };
+    let desc = srv_desc(words);
+    let element = element_size(&desc);
+    // SAFETY: a buffer view's union member.
+    let buffer = unsafe { desc.Anonymous.Buffer };
+    Some((
+        base + buffer.FirstElement * element,
+        u64::from(buffer.NumElements) * element,
+    ))
+}
+
+/// [`buffer_range`] of an unordered access view of memory at `base`.
+fn unordered_range(base: u64, words: &[u32; 10]) -> Option<(u64, u64)> {
+    let desc = uav_desc(words);
+    // SAFETY: a buffer view's union member.
+    let buffer = unsafe { desc.Anonymous.Buffer };
+    let element = if buffer.StructureByteStride > 0 {
+        u64::from(buffer.StructureByteStride)
+    } else if buffer.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0 {
+        4
+    } else {
+        crate::resource::element(desc.Format.0 as u32)?.0
+    };
+    Some((
+        base + buffer.FirstElement * element,
+        u64::from(buffer.NumElements) * element,
+    ))
+}
+
+/// The host resource a slot made by [`make`] views, if any.
+type Kept = Option<ID3D12Resource>;
+
+fn buffer_srv(
+    address: u64,
+    len: u64,
+    mut desc: D3D12_SHADER_RESOURCE_VIEW_DESC,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+) -> Option<Kept> {
+    let shadow = crate::shadow::find(address, len)?;
+    let element = element_size(&desc);
+    // SAFETY: a buffer view's union member.
+    let buffer = unsafe { &mut desc.Anonymous.Buffer };
+    let offset = shadow.offset(address);
+    if element == 0 || offset % element != 0 {
+        once!(
+            offset,
+            element,
+            "buffer view not on an element of its host copy"
+        );
+        return None;
+    }
+    buffer.FirstElement += offset / element;
+    let host = host()?;
+    // SAFETY: a live buffer and a slot of our heap.
+    unsafe {
+        host.device
+            .CreateShaderResourceView(&shadow.buffer, Some(&desc), at)
+    };
+    Some(Some(shadow.buffer.clone()))
+}
+
+/// A buffer view's first element and count as the host takes them, in a
+/// buffer of `total` elements: the console's count of zero means "to the
+/// end of the buffer" (the host refuses zero), a count past the end is cut
+/// to it, and a first element past the end is taken as the last element so
+/// that a view the title means nothing by stays one the host takes.
+/// `None` only for an empty buffer.
+fn buffer_elements(first: u64, count: u32, total: u64) -> Option<(u64, u32)> {
+    if total == 0 {
+        return None;
+    }
+    let first = first.min(total - 1);
+    let left = total - first;
+    let count = u64::from(count);
+    let count = if count == 0 || count > left { left } else { count };
+    Some((first, count.min(u64::from(u32::MAX)) as u32))
+}
+
+/// An unordered access view of title buffer memory at `address` (`len`
+/// bytes) on its host copy, as [`buffer_srv`]; false if the copy cannot be
+/// written by shaders (upload memory).
+/// shortcut: what shaders write stays in the host copy; title memory (and
+/// so the CPU, and copies run on the CPU) does not see it.
+fn buffer_uav(
+    address: u64,
+    len: u64,
+    mut desc: D3D12_UNORDERED_ACCESS_VIEW_DESC,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+) -> Option<Kept> {
+    let shadow = crate::shadow::find(address, len)?;
+    // SAFETY: a live buffer.
+    let flags = unsafe { shadow.buffer.GetDesc() }.Flags;
+    if flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0 {
+        once!("unordered access to a buffer whose host copy shaders cannot write");
+        return None;
+    }
+    // SAFETY: a buffer view's union member.
+    let buffer = unsafe { &mut desc.Anonymous.Buffer };
+    let element = if buffer.StructureByteStride > 0 {
+        u64::from(buffer.StructureByteStride)
+    } else if buffer.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0 {
+        4
+    } else {
+        crate::resource::element(desc.Format.0 as u32).map_or(0, |(bytes, _)| bytes)
+    };
+    let offset = shadow.offset(address);
+    if element == 0 || offset % element != 0 {
+        once!(offset, element, "unordered buffer view not on an element of its host copy");
+        return None;
+    }
+    buffer.FirstElement += offset / element;
+    buffer.CounterOffsetInBytes = 0;
+    // The console takes a count of zero as "to the end of the buffer"; the
+    // host refuses zero (invalid View dimensions, and the device is
+    // removed), so say what the console means. Grand Theft Auto VI's first
+    // such view, at the intro cartoon (2026-11-26), was a structured view
+    // of 16-byte elements at element 2704088 with a count of zero.
+    // SAFETY: a live buffer.
+    let total = unsafe { shadow.buffer.GetDesc() }.Width / element;
+    let (first, count) = match buffer_elements(buffer.FirstElement, buffer.NumElements, total) {
+        Some(elements) => elements,
+        None => {
+            once!(
+                bytes = unsafe { shadow.buffer.GetDesc() }.Width,
+                element,
+                "unordered access to an empty buffer"
+            );
+            return None;
+        }
+    };
+    if (first, count) != (buffer.FirstElement, buffer.NumElements) {
+        once!(
+            first,
+            count,
+            was_first = buffer.FirstElement,
+            was_count = buffer.NumElements,
+            total,
+            element,
+            "buffer UAV count made one the host takes"
+        );
+    }
+    buffer.FirstElement = first;
+    buffer.NumElements = count;
+    let host = host()?;
+    // SAFETY: a live buffer and a slot of our heap.
+    unsafe {
+        host.device
+            .CreateUnorderedAccessView(&shadow.buffer, None::<&ID3D12Resource>, Some(&desc), at)
+    };
+    Some(Some(shadow.buffer.clone()))
+}
+
+/// Whether the host can make a shader (or unordered access) view of
+/// `texture` in `format` (none: the texture's own). The console allows any
+/// view; the host refuses (and removes the device for) views without the
+/// resource's permission, of typed depth, and in another format than a
+/// typed resource's. A view of a typed texture in another format of its
+/// family takes the texture's format.
+/// shortcut: such a view (sRGB of UNORM, say) reads without its
+/// conversion; cast with castable formats if colors come out wrong.
+fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordered: bool) -> bool {
+    use crate::resource::{DEPTH_FORMATS, family};
+    // SAFETY: a live resource.
+    let d = unsafe { texture.GetDesc() };
+    let allowed = if unordered {
+        d.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 != 0
+    } else {
+        d.Flags.0 & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE.0 == 0
+    };
+    let own = d.Format.0 as u32;
+    if !allowed || DEPTH_FORMATS.iter().any(|&(typed, _)| typed == own) {
+        once!(
+            unordered,
+            format = own,
+            flags = d.Flags.0,
+            "view the host does not allow"
+        );
+        return false;
+    }
+    // Every family has more than one format, its typeless one first.
+    let typeless = family(own) == own && family(own + 1) == own;
+    if let Some(format) = format.as_deref_mut()
+        && unordered
+        && let Some(&(_, linear)) = crate::resource::SRGB
+            .iter()
+            .find(|&&(s, _)| s == format.0 as u32)
+    {
+        format.0 = linear as i32;
+    }
+    let view = format.as_ref().map_or(0, |f| f.0 as u32);
+    if view == 0 {
+        return !typeless;
+    }
+    if family(view) != family(own) {
+        once!(view, own, "view format of another family");
+        return false;
+    }
+    if let Some(format) = format
+        && !typeless
+    {
+        *format = d.Format;
+    }
+    true
+}
+
+/// Adjusts the most detailed mip and mip count in a shader resource view.
+pub fn adjust_mips(most_detailed: &mut u32, mip_levels: &mut u32, drop: u32, host_mips: u32) {
+    let dropped_from_view = drop.saturating_sub(*most_detailed);
+    *most_detailed = most_detailed
+        .saturating_sub(drop)
+        .min(host_mips.saturating_sub(1));
+    if *mip_levels != u32::MAX {
+        let surviving_mips = mip_levels.saturating_sub(dropped_from_view);
+        let max_mips = host_mips.saturating_sub(*most_detailed);
+        *mip_levels = surviving_mips.min(max_mips).max(1);
+    }
+}
+
+/// Adjusts an SRV mip window and `ResourceMinLODClamp` for a mip-dropped texture.
+fn adjust_srv_window(
+    most_detailed: &mut u32,
+    mip_levels: &mut u32,
+    min_lod_clamp: &mut f32,
+    drop: u32,
+    host_mips: u32,
+) {
+    adjust_mips(most_detailed, mip_levels, drop, host_mips);
+    if *min_lod_clamp > 0.0 {
+        *min_lod_clamp = (*min_lod_clamp - drop as f32).max(0.0);
+    }
+}
+
+/// Clamps shader resource view mips to the surviving host miplevel range
+/// when the underlying host texture had mips dropped for low VRAM budgets.
+fn adjust_srv_for_dropped_mips(
+    desc: &mut D3D12_SHADER_RESOURCE_VIEW_DESC,
+    drop: u32,
+    host_mips: u32,
+) {
+    match desc.ViewDimension {
+        D3D12_SRV_DIMENSION_TEXTURE1D => {
+            // SAFETY: matching union variant for ViewDimension.
+            let tex = unsafe { &mut desc.Anonymous.Texture1D };
+            adjust_srv_window(
+                &mut tex.MostDetailedMip,
+                &mut tex.MipLevels,
+                &mut tex.ResourceMinLODClamp,
+                drop,
+                host_mips,
+            );
+        }
+        D3D12_SRV_DIMENSION_TEXTURE1DARRAY => {
+            // SAFETY: matching union variant for ViewDimension.
+            let tex = unsafe { &mut desc.Anonymous.Texture1DArray };
+            adjust_srv_window(
+                &mut tex.MostDetailedMip,
+                &mut tex.MipLevels,
+                &mut tex.ResourceMinLODClamp,
+                drop,
+                host_mips,
+            );
+        }
+        D3D12_SRV_DIMENSION_TEXTURE2D => {
+            // SAFETY: matching union variant for ViewDimension.
+            let tex = unsafe { &mut desc.Anonymous.Texture2D };
+            adjust_srv_window(
+                &mut tex.MostDetailedMip,
+                &mut tex.MipLevels,
+                &mut tex.ResourceMinLODClamp,
+                drop,
+                host_mips,
+            );
+        }
+        D3D12_SRV_DIMENSION_TEXTURE2DARRAY => {
+            // SAFETY: matching union variant for ViewDimension.
+            let tex = unsafe { &mut desc.Anonymous.Texture2DArray };
+            adjust_srv_window(
+                &mut tex.MostDetailedMip,
+                &mut tex.MipLevels,
+                &mut tex.ResourceMinLODClamp,
+                drop,
+                host_mips,
+            );
+        }
+        D3D12_SRV_DIMENSION_TEXTURE3D => {
+            // SAFETY: matching union variant for ViewDimension.
+            let tex = unsafe { &mut desc.Anonymous.Texture3D };
+            adjust_srv_window(
+                &mut tex.MostDetailedMip,
+                &mut tex.MipLevels,
+                &mut tex.ResourceMinLODClamp,
+                drop,
+                host_mips,
+            );
+        }
+        D3D12_SRV_DIMENSION_TEXTURECUBE => {
+            // SAFETY: matching union variant for ViewDimension.
+            let tex = unsafe { &mut desc.Anonymous.TextureCube };
+            adjust_srv_window(
+                &mut tex.MostDetailedMip,
+                &mut tex.MipLevels,
+                &mut tex.ResourceMinLODClamp,
+                drop,
+                host_mips,
+            );
+        }
+        D3D12_SRV_DIMENSION_TEXTURECUBEARRAY => {
+            // SAFETY: matching union variant for ViewDimension.
+            let tex = unsafe { &mut desc.Anonymous.TextureCubeArray };
+            adjust_srv_window(
+                &mut tex.MostDetailedMip,
+                &mut tex.MipLevels,
+                &mut tex.ResourceMinLODClamp,
+                drop,
+                host_mips,
+            );
+        }
+        _ => {}
+    }
+}
+
+/// Makes the host descriptor for `view` at `at`: the host resource it
+/// views, or `None` if it cannot.
+fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
+    let host = host()?;
+    let device = &host.device;
+    match view {
+        &View::Constant(address, size) => {
+            let shadow = crate::shadow::find(address, u64::from(size))?;
+            let gpu = shadow.gpu(address);
+            if gpu % 256 != 0 {
+                once!(
+                    address = format_args!("{address:#x}"),
+                    "constant buffer not 256-byte aligned on the host"
+                );
+                return None;
+            }
+            let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
+                BufferLocation: gpu,
+                SizeInBytes: size.next_multiple_of(256),
+            };
+            // SAFETY: a slot of our heap; the range lies in the host copy.
+            unsafe { device.CreateConstantBufferView(Some(&desc), at) };
+            Some(Some(shadow.buffer.clone()))
+        }
+        View::Shader(resource, desc) => {
+            let resource = *resource as crate::object::This;
+            if let Some(texture) = crate::resource::host_resource(resource) {
+                let mut desc = desc.as_ref().map(srv_desc);
+                if !fits(texture, desc.as_mut().map(|d| &mut d.Format), false) {
+                    return None;
+                }
+                if let (Some(d), Some((_, orig))) =
+                    (desc.as_mut(), crate::resource::texture_memory(resource))
+                {
+                    // SAFETY: live texture.
+                    let host_mips = u32::from(unsafe { texture.GetDesc() }.MipLevels);
+                    let drop = u32::from(orig.mip_levels).saturating_sub(host_mips);
+                    if drop > 0 {
+                        adjust_srv_for_dropped_mips(d, drop, host_mips);
+                    }
+                }
+                // SAFETY: a live texture and a slot of our heap.
+                unsafe {
+                    device.CreateShaderResourceView(
+                        texture,
+                        desc.as_ref().map(std::ptr::from_ref),
+                        at,
+                    )
+                };
+                Some(Some(texture.clone()))
+            } else if let (Some((data, len)), Some(desc)) =
+                (crate::resource::buffer_bytes(resource), desc)
+            {
+                buffer_srv(data as u64, len, srv_desc(desc), at)
+            } else {
+                None
+            }
+        }
+        View::Unordered(resource, _counter, desc) => {
+            let resource = *resource as crate::object::This;
+            let Some(texture) = crate::resource::host_resource(resource) else {
+                return match (crate::resource::buffer_bytes(resource), desc) {
+                    (Some((data, len)), Some(desc)) => {
+                        buffer_uav(data as u64, len, uav_desc(desc), at)
+                    }
+                    _ => None,
+                };
+            };
+            let mut desc = desc.as_ref().map(uav_desc);
+            if !fits(texture, desc.as_mut().map(|d| &mut d.Format), true) {
+                return None;
+            }
+            // SAFETY: a live texture and a slot of our heap.
+            unsafe {
+                device.CreateUnorderedAccessView(
+                    texture,
+                    None::<&ID3D12Resource>,
+                    desc.as_ref().map(std::ptr::from_ref),
+                    at,
+                )
+            };
+            Some(Some(texture.clone()))
+        }
+        View::Sampler(words) => {
+            // SAFETY: 13 words in the host's layout.
+            let desc = unsafe {
+                std::ptr::from_ref(words)
+                    .cast::<D3D12_SAMPLER_DESC>()
+                    .read_unaligned()
+            };
+            // SAFETY: a slot of our sampler heap.
+            unsafe { device.CreateSampler(&desc, at) };
+            Some(None)
+        }
+        View::ConsoleSampler(words) => {
+            let desc = crate::sampler::console(words);
+            // SAFETY: a slot of our sampler heap.
+            unsafe { device.CreateSampler(&desc, at) };
+            Some(None)
+        }
+        View::Placed(unordered, resource, desc) => {
+            if let Some(view) = placed_texture(view) {
+                return make(&view, at);
+            }
+            const BUFFER: u32 = 1;
+            if resource[0] != BUFFER {
+                // shortcut: unordered access to a texture the title placed
+                // itself is not mirrored; give it a resource as shader
+                // views of such textures get when a dispatch writes one.
+                once!(dimension = resource[0], "placed unordered texture view not mirrored");
+                return None;
+            }
+            // The resource description's width, after the alignment.
+            let len = u64::from(resource[4]) | u64::from(resource[5]) << 32;
+            let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+            let words: &[u32; 10] = desc[..10].try_into().unwrap_or(&[0; 10]);
+            if *unordered {
+                buffer_uav(address, len, uav_desc(words), at)
+            } else {
+                buffer_srv(address, len, srv_desc(words), at)
+            }
+        }
+    }
+}
+
+/// A shader view of a texture the title placed in memory itself, as a view
+/// of the resource made for that memory (on first use).
+pub(crate) fn placed_texture(view: &View) -> Option<View> {
+    const BUFFER: u32 = 1;
+    let View::Placed(false, resource, desc) = view else {
+        return None;
+    };
+    if resource[0] == BUFFER {
+        return None;
+    }
+    let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+    let texture = crate::resource::texture_at(address, resource)?;
+    Some(View::Shader(texture as usize, desc[..10].try_into().ok()))
+}
+
+/// A null view of the kind `view` is, for a slot whose view the host
+/// cannot make: unordered access (to a buffer or a 2D texture) or a shader
+/// view. Writes to it are dropped, reads give zeros.
+fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    let Some(host) = host() else { return };
+    let is_buffer = |r: &usize| crate::resource::buffer_bytes(*r as crate::object::This).is_some();
+    // Unordered views: whether a buffer, and the title's view dimension.
+    let (buffer, dimension) = match view {
+        View::Unordered(r, _, desc) => (
+            is_buffer(r) || desc.is_some_and(|d| d[1] == 1),
+            desc.map(|d| d[1]),
+        ),
+        View::Placed(true, resource, desc) => (resource[0] == 1, Some(desc[1])),
+        // Shader views of buffers read nothing through a null buffer view:
+        // a null 2D view where the shader expects a buffer is a mismatch
+        // the hardware does not survive in general (GPU-based validation
+        // reports it).
+        View::Shader(r, desc) if is_buffer(r) || desc.is_some_and(|d| d[1] == 1) => {
+            return null_buffer_view(at);
+        }
+        View::Placed(false, resource, _) if resource[0] == 1 => return null_buffer_view(at),
+        // Textures: a null view of the title's dimension (1D, arrays, 3D,
+        // cubes), not always 2D.
+        View::Shader(_, Some(desc)) => return null_like(desc, at),
+        View::Placed(false, _, desc) => {
+            return null_like(desc[..10].try_into().unwrap_or(&[0; 10]), at);
+        }
+        View::Constant(..) => {
+            let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC::default();
+            // SAFETY: a slot of our heap; a zero location makes a null view.
+            return unsafe { host.device.CreateConstantBufferView(Some(&desc), at) };
+        }
+        _ => return null_view(at),
+    };
+    let desc = if buffer {
+        D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_UINT,
+            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+            ..Default::default()
+        }
+    } else {
+        null_uav_desc(dimension)
+    };
+    // SAFETY: a slot of our heap; a null resource is allowed with a desc.
+    unsafe {
+        host.device.CreateUnorderedAccessView(
+            None::<&ID3D12Resource>,
+            None::<&ID3D12Resource>,
+            Some(&desc),
+            at,
+        )
+    };
+}
+
+/// A null texture UAV of the title's view dimension (1D, 1D or 2D arrays,
+/// 3D), 2D if it names none: a 2D null view where the shader writes a 3D
+/// texture is a mismatch GPU-based validation reports (the world's wind
+/// field, CS_CopyWindFieldBeforeUpdateWithSmooth, 2026-11-24).
+fn null_uav_desc(dimension: Option<u32>) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
+    let mut desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        Format: DXGI_FORMAT_R32_UINT,
+        ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+        ..Default::default()
+    };
+    match dimension.map(|d| D3D12_UAV_DIMENSION(d as i32)) {
+        Some(D3D12_UAV_DIMENSION_TEXTURE1D) => {
+            desc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE1D;
+        }
+        Some(D3D12_UAV_DIMENSION_TEXTURE1DARRAY) => {
+            desc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE1DARRAY;
+            desc.Anonymous.Texture1DArray = D3D12_TEX1D_ARRAY_UAV {
+                ArraySize: 1,
+                ..Default::default()
+            };
+        }
+        Some(D3D12_UAV_DIMENSION_TEXTURE2DARRAY) => {
+            desc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2DARRAY;
+            desc.Anonymous.Texture2DArray = D3D12_TEX2D_ARRAY_UAV {
+                ArraySize: 1,
+                ..Default::default()
+            };
+        }
+        Some(D3D12_UAV_DIMENSION_TEXTURE3D) => {
+            desc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE3D;
+            desc.Anonymous.Texture3D = D3D12_TEX3D_UAV {
+                WSize: u32::MAX,
+                ..Default::default()
+            };
+        }
+        _ => {}
+    }
+    desc
+}
+
+/// A buffer view that reads zeros (raw, as translated shaders mostly read
+/// buffers).
+fn null_buffer_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    let Some(host) = host() else { return };
+    let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: DXGI_FORMAT_R32_TYPELESS,
+        ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Buffer: D3D12_BUFFER_SRV {
+                NumElements: 1,
+                Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                ..Default::default()
+            },
+        },
+    };
+    // SAFETY: a slot of our heap; a null resource is allowed with a desc.
+    unsafe {
+        host.device
+            .CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), at)
+    };
+}
+
+/// A texture view that reads zeros with the dimension (and mip and array
+/// counts) of the title's description `words`; 2D if it names none.
+fn null_like(words: &[u32; 10], at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    const TEXTURES: std::ops::RangeInclusive<u32> = 2..=10;
+    if !TEXTURES.contains(&words[1]) {
+        return null_view(at);
+    }
+    let Some(host) = host() else { return };
+    // One mip, one slice or cube, plane 0: fields a null view still checks.
+    let mut w = [0u32; 10];
+    w[1] = words[1];
+    match words[1] {
+        6 => {}
+        7 => w[5] = 1,
+        3 | 5 | 10 => (w[5], w[7]) = (1, 1),
+        _ => w[5] = 1,
+    }
+    let mut desc = srv_desc(&w);
+    desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    // SAFETY: a slot of our heap; a null resource is allowed with a desc.
+    unsafe {
+        host.device
+            .CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), at)
+    };
+}
+
+/// An R32 DXGI format compatible with the DXIL component type in `props1`'s
+/// low byte (signed integer, unsigned integer, or float).
+fn comp_format(props1: u32) -> DXGI_FORMAT {
+    match props1 & 0xFF {
+        2 | 4 | 6 => DXGI_FORMAT_R32_SINT,
+        1 | 3 | 5 | 7 => DXGI_FORMAT_R32_UINT,
+        _ => DXGI_FORMAT_R32_FLOAT,
+    }
+}
+
+/// Maps a DXIL `ResourceProperties` pair (`props`: resource kind in `props.0`
+/// low byte, UAV bit `0x1000`, component type or structure stride in
+/// `props.1`) to a matching null descriptor description. Returns `None` for
+/// kinds with no view descriptor (samplers, unknown kinds, or MSAA UAVs).
+pub(crate) fn null_desc_for_props(props: (u32, u32)) -> Option<NullDesc> {
+    let kind = props.0 & 0xFF;
+    let uav = props.0 & 0x1000 != 0;
+    if uav {
+        let desc = match kind {
+            1 => D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: comp_format(props.1),
+                ViewDimension: D3D12_UAV_DIMENSION_TEXTURE1D,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Texture1D: D3D12_TEX1D_UAV { MipSlice: 0 },
+                },
+            },
+            2 => D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: comp_format(props.1),
+                ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Texture2D: D3D12_TEX2D_UAV {
+                        MipSlice: 0,
+                        PlaneSlice: 0,
+                    },
+                },
+            },
+            4 => D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: comp_format(props.1),
+                ViewDimension: D3D12_UAV_DIMENSION_TEXTURE3D,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Texture3D: D3D12_TEX3D_UAV {
+                        MipSlice: 0,
+                        FirstWSlice: 0,
+                        WSize: 1,
+                    },
+                },
+            },
+            6 => D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: comp_format(props.1),
+                ViewDimension: D3D12_UAV_DIMENSION_TEXTURE1DARRAY,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Texture1DArray: D3D12_TEX1D_ARRAY_UAV {
+                        MipSlice: 0,
+                        FirstArraySlice: 0,
+                        ArraySize: 1,
+                    },
+                },
+            },
+            5 | 7 | 9 => D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: comp_format(props.1),
+                ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2DARRAY,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Texture2DArray: D3D12_TEX2D_ARRAY_UAV {
+                        MipSlice: 0,
+                        FirstArraySlice: 0,
+                        ArraySize: 1,
+                        PlaneSlice: 0,
+                    },
+                },
+            },
+            10 => D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: comp_format(props.1),
+                ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_UAV {
+                        FirstElement: 0,
+                        NumElements: 1,
+                        StructureByteStride: 0,
+                        CounterOffsetInBytes: 0,
+                        Flags: D3D12_BUFFER_UAV_FLAG_NONE,
+                    },
+                },
+            },
+            11 => D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_TYPELESS,
+                ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_UAV {
+                        FirstElement: 0,
+                        NumElements: 1,
+                        StructureByteStride: 0,
+                        CounterOffsetInBytes: 0,
+                        Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                    },
+                },
+            },
+            12 => D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: DXGI_FORMAT_UNKNOWN,
+                ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_UAV {
+                        FirstElement: 0,
+                        NumElements: 1,
+                        StructureByteStride: if props.1 > 0 { props.1 } else { 4 },
+                        CounterOffsetInBytes: 0,
+                        Flags: D3D12_BUFFER_UAV_FLAG_NONE,
+                    },
+                },
+            },
+            _ => return None,
+        };
+        return Some(NullDesc::Uav(desc));
+    }
+    if kind == 13 {
+        return Some(NullDesc::Cbv);
+    }
+    let srv = |format, dim, anon| D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: format,
+        ViewDimension: dim,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: anon,
+    };
+    let desc = match kind {
+        1 => srv(
+            comp_format(props.1),
+            D3D12_SRV_DIMENSION_TEXTURE1D,
+            D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture1D: D3D12_TEX1D_SRV {
+                    MipLevels: 1,
+                    ..Default::default()
+                },
+            },
+        ),
+        2 => srv(
+            comp_format(props.1),
+            D3D12_SRV_DIMENSION_TEXTURE2D,
+            D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_SRV {
+                    MipLevels: 1,
+                    ..Default::default()
+                },
+            },
+        ),
+        3 => srv(
+            comp_format(props.1),
+            D3D12_SRV_DIMENSION_TEXTURE2DMS,
+            D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2DMS: D3D12_TEX2DMS_SRV::default(),
+            },
+        ),
+        4 => srv(
+            comp_format(props.1),
+            D3D12_SRV_DIMENSION_TEXTURE3D,
+            D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture3D: D3D12_TEX3D_SRV {
+                    MipLevels: 1,
+                    ..Default::default()
+                },
+            },
+        ),
+        5 => srv(
+            comp_format(props.1),
+            D3D12_SRV_DIMENSION_TEXTURECUBE,
+            D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                TextureCube: D3D12_TEXCUBE_SRV {
+                    MipLevels: 1,
+                    ..Default::default()
+                },
+            },
+        ),
+        6 => srv(
+            comp_format(props.1),
+            D3D12_SRV_DIMENSION_TEXTURE1DARRAY,
+            D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture1DArray: D3D12_TEX1D_ARRAY_SRV {
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    ..Default::default()
+                },
+            },
+        ),
+        7 => srv(
+            comp_format(props.1),
+            D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
+            D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2DArray: D3D12_TEX2D_ARRAY_SRV {
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    ..Default::default()
+                },
+            },
+        ),
+        8 => srv(
+            comp_format(props.1),
+            D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY,
+            D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2DMSArray: D3D12_TEX2DMS_ARRAY_SRV {
+                    FirstArraySlice: 0,
+                    ArraySize: 1,
+                },
+            },
+        ),
+        9 => srv(
+            comp_format(props.1),
+            D3D12_SRV_DIMENSION_TEXTURECUBEARRAY,
+            D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                TextureCubeArray: D3D12_TEXCUBE_ARRAY_SRV {
+                    MipLevels: 1,
+                    NumCubes: 1,
+                    ..Default::default()
+                },
+            },
+        ),
+        10 => srv(
+            comp_format(props.1),
+            D3D12_SRV_DIMENSION_BUFFER,
+            D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_SRV {
+                    NumElements: 1,
+                    Flags: D3D12_BUFFER_SRV_FLAG_NONE,
+                    ..Default::default()
+                },
+            },
+        ),
+        11 => srv(
+            DXGI_FORMAT_R32_TYPELESS,
+            D3D12_SRV_DIMENSION_BUFFER,
+            D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_SRV {
+                    NumElements: 1,
+                    Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                    ..Default::default()
+                },
+            },
+        ),
+        12 => srv(
+            DXGI_FORMAT_UNKNOWN,
+            D3D12_SRV_DIMENSION_BUFFER,
+            D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_SRV {
+                    NumElements: 1,
+                    StructureByteStride: if props.1 > 0 { props.1 } else { 4 },
+                    Flags: D3D12_BUFFER_SRV_FLAG_NONE,
+                    ..Default::default()
+                },
+            },
+        ),
+        _ => return None,
+    };
+    Some(NullDesc::Srv(desc))
+}
+
+/// Writes `desc` as a null descriptor at host heap slot `at`.
+fn write_null(desc: &NullDesc, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    let Some(host) = host() else { return };
+    match desc {
+        NullDesc::Srv(d) => {
+            // SAFETY: a slot of our heap; a null resource is allowed with a desc.
+            unsafe {
+                host.device
+                    .CreateShaderResourceView(None::<&ID3D12Resource>, Some(d), at)
+            };
+        }
+        NullDesc::Uav(d) => {
+            // SAFETY: a slot of our heap; a null resource is allowed with a desc.
+            unsafe {
+                host.device.CreateUnorderedAccessView(
+                    None::<&ID3D12Resource>,
+                    None::<&ID3D12Resource>,
+                    Some(d),
+                    at,
+                )
+            };
+        }
+        NullDesc::Cbv => {
+            let d = D3D12_CONSTANT_BUFFER_VIEW_DESC::default();
+            // SAFETY: a slot of our heap; a zero location makes a null CBV.
+            unsafe { host.device.CreateConstantBufferView(Some(&d), at) };
+        }
+    }
+}
+
+/// A view that reads zeros, for slots whose view the host cannot make.
+/// shortcut: slots with no view at all get this null 2D view unless a
+/// shader annotates the slot (`table_views`, then a null of that kind);
+/// untyped null buffer views there did not stop the world's low-address
+/// page faults (2026-11-24, run w10), so they alone are not the cause.
+fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    let Some(host) = host() else { return };
+    let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Texture2D: D3D12_TEX2D_SRV {
+                MipLevels: 1,
+                ..Default::default()
+            },
+        },
+    };
+    // SAFETY: a slot of our heap; a null resource is allowed with a desc.
+    unsafe {
+        host.device
+            .CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), at)
+    };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A null texture UAV keeps the title's dimension (3D for the world's
+    /// wind field), and is 2D when the title names none.
+    #[test]
+    fn null_uavs_keep_the_titles_dimension() {
+        let d = null_uav_desc(Some(8));
+        assert_eq!(d.ViewDimension, D3D12_UAV_DIMENSION_TEXTURE3D);
+        // SAFETY: the member the dimension names.
+        assert_eq!(unsafe { d.Anonymous.Texture3D.WSize }, u32::MAX);
+        let d = null_uav_desc(Some(5));
+        assert_eq!(d.ViewDimension, D3D12_UAV_DIMENSION_TEXTURE2DARRAY);
+        // SAFETY: the member the dimension names.
+        assert_eq!(unsafe { d.Anonymous.Texture2DArray.ArraySize }, 1);
+        let dimension = |d| null_uav_desc(d).ViewDimension;
+        assert_eq!(dimension(Some(2)), D3D12_UAV_DIMENSION_TEXTURE1D);
+        assert_eq!(dimension(Some(4)), D3D12_UAV_DIMENSION_TEXTURE2D);
+        assert_eq!(dimension(None), D3D12_UAV_DIMENSION_TEXTURE2D);
+        // Multisampled UAVs need a cap; they stay 2D.
+        assert_eq!(dimension(Some(6)), D3D12_UAV_DIMENSION_TEXTURE2D);
+    }
+
+    /// A console count of zero is "to the end": the host wants one instead
+    /// of zero, cuts a count past the end, and takes a first element past
+    /// the end as the last one. An empty buffer has no view.
+    #[test]
+    fn buffer_views_take_the_consoles_zero_count_as_the_rest() {
+        // A 182 MB buffer of 16-byte elements: 11,403,264 of them.
+        let total = 11_403_264;
+        // The intro cartoon's view: element 2,704,088, count zero.
+        assert_eq!(
+            buffer_elements(2_704_088, 0, total),
+            Some((2_704_088, 8_699_176))
+        );
+        // A count that fits is left alone.
+        assert_eq!(buffer_elements(4, 2, 16), Some((4, 2)));
+        // A count past the end is cut to it.
+        assert_eq!(buffer_elements(8, 100, 16), Some((8, 8)));
+        // A first element past the end is the last one, with one element.
+        assert_eq!(buffer_elements(99, 0, 16), Some((15, 1)));
+        // An empty buffer has no view at all.
+        assert_eq!(buffer_elements(0, 0, 0), None);
+    }
+
+    /// A null 3D UAV made on the real device leaves it alive.
+    #[test]
+    fn null_3d_uav_is_accepted_by_the_device() {
+        let Some(host) = host() else {
+            return; // no host GPU
+        };
+        let Some(heap) = HostHeap::new(false, 4, 0) else {
+            return;
+        };
+        let view = View::Unordered(0, 0, Some([28, 8, 0, 0, 0, 0, 0, 0, 0, 0]));
+        null_for(&view, heap.cpu(0));
+        // SAFETY: a plain device query.
+        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+    }
+
+    /// The CPU-side block used to initialize null samplers must fit the
+    /// same portable sampler limit as the shader-visible heap.
+    #[test]
+    fn portable_sampler_null_fill_fits_the_host_limit() {
+        if host().is_none() {
+            return; // no host GPU
+        }
+        let heap = HostHeap::new(true, D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE, 0)
+            .expect("portable sampler heap must initialize");
+        assert!(
+            heap.fill_null(
+                D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
+                D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE,
+            )
+            .is_ok()
+        );
+    }
+
+    /// A view heap is never sized past what the device takes: 2^20 title
+    /// slots plus the dynamic range asked for 1,310,720 views on a device
+    /// that takes 1,000,000 (upstream #735).
+    #[test]
+    fn view_heaps_stay_within_the_device_limit() {
+        let capped = view_heap_sizes(1 << 20, PORTABLE_VIEWS);
+        assert_eq!(
+            capped,
+            [
+                (PORTABLE_VIEWS, PORTABLE_VIEWS - DYNAMIC, DYNAMIC),
+                (PORTABLE_VIEWS, PORTABLE_VIEWS - MIN_DYNAMIC, MIN_DYNAMIC),
+            ]
+        );
+        assert_eq!(
+            view_heap_sizes(4, PORTABLE_VIEWS),
+            [(4 + DYNAMIC, 4, DYNAMIC), (4 + MIN_DYNAMIC, 4, MIN_DYNAMIC)]
+        );
+        let only_small = PORTABLE_VIEWS - DYNAMIC + 1;
+        assert_eq!(
+            view_heap_sizes(only_small, PORTABLE_VIEWS),
+            [(only_small + MIN_DYNAMIC, only_small, MIN_DYNAMIC)]
+        );
+        // A device that reports a larger limit gets the larger range.
+        assert_eq!(
+            view_heap_sizes(1 << 20, 1 << 21)[0],
+            ((1 << 20) + DYNAMIC, 1 << 20, DYNAMIC)
+        );
+        for count in [0, 1, 999_999, 1_000_000, u32::MAX] {
+            let sizes = view_heap_sizes(count, PORTABLE_VIEWS);
+            assert!(!sizes.is_empty());
+            for (size, titles, extra) in sizes {
+                assert!(size <= PORTABLE_VIEWS && titles + extra == size && titles <= count);
+            }
+        }
+    }
+
+    /// Dynamic slots stay taken until given back, and runs do not wrap.
+    #[test]
+    fn dynamic_slots_are_held_until_released() {
+        let Some(heap) = HostHeap::new(false, 4, 0) else {
+            return; // no host GPU
+        };
+        let a = heap.dynamic(heap.dynamic - 100).unwrap();
+        let b = heap.dynamic(60).unwrap();
+        assert_eq!((a, b), (4, 4 + heap.dynamic - 100));
+        // 40 left at the end: 50 do not fit until something is given back.
+        assert_eq!(heap.dynamic(50), None);
+        heap.release(a, 50);
+        assert_eq!(heap.dynamic(50), Some(4));
+        assert_eq!(heap.dynamic(40), Some(4 + heap.dynamic - 40));
+    }
+
+    /// Dropped mips correctly clamp straddled and fully pruned SRV windows.
+    #[test]
+    fn srv_mips_adjustment_handles_straddled_and_dropped_views() {
+        let mut most_detailed = 1;
+        let mut mip_levels = 3;
+        // 64x64 texture with 7 levels, drop 2 -> host has 5 levels (0..4 representing guest 2..6).
+        // Guest view requests levels 1..=3 (3 levels).
+        // Level 1 dropped, surviving are 2..=3 (2 levels).
+        // Host should receive MostDetailedMip: 0, MipLevels: 2 (representing guest 2..=3).
+        adjust_mips(&mut most_detailed, &mut mip_levels, 2, 5);
+        assert_eq!(most_detailed, 0);
+        assert_eq!(mip_levels, 2);
+
+        // Entirely dropped view (requesting levels 0..=1 with drop 2) clamps to at least 1.
+        let mut most_detailed = 0;
+        let mut mip_levels = 2;
+        adjust_mips(&mut most_detailed, &mut mip_levels, 2, 5);
+        assert_eq!(most_detailed, 0);
+        assert_eq!(mip_levels, 1);
+
+        // Surviving view (requesting levels 3..=4 with drop 2)
+        let mut most_detailed = 3;
+        let mut mip_levels = 2;
+        adjust_mips(&mut most_detailed, &mut mip_levels, 2, 5);
+        assert_eq!(most_detailed, 1);
+        assert_eq!(mip_levels, 2);
+
+        // Unbounded view (u32::MAX)
+        let mut most_detailed = 1;
+        let mut mip_levels = u32::MAX;
+        adjust_mips(&mut most_detailed, &mut mip_levels, 2, 5);
+        assert_eq!(most_detailed, 0);
+        assert_eq!(mip_levels, u32::MAX);
+
+        // Out-of-range view (most_detailed >= drop + host_mips) clamps safely to last host mip.
+        let mut most_detailed = 8;
+        let mut mip_levels = 2;
+        adjust_mips(&mut most_detailed, &mut mip_levels, 2, 5);
+        assert_eq!(most_detailed, 4);
+        assert_eq!(mip_levels, 1);
+
+        // ResourceMinLODClamp is also shifted by drop and clamped to >= 0.0.
+        let mut srv2d = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_SRV {
+                    MostDetailedMip: 1,
+                    MipLevels: 3,
+                    PlaneSlice: 0,
+                    ResourceMinLODClamp: 3.5,
+                },
+            },
+            ..Default::default()
+        };
+        adjust_srv_for_dropped_mips(&mut srv2d, 2, 5);
+        // SAFETY: `ViewDimension` is `TEXTURE2D`.
+        let t2 = unsafe { srv2d.Anonymous.Texture2D };
+        assert_eq!((t2.MostDetailedMip, t2.MipLevels), (0, 2));
+        assert_eq!(t2.ResourceMinLODClamp, 1.5);
+    }
+
+    #[test]
+    fn null_desc_maps_buffer_and_texture_annotations() {
+        // Raw buffer SRV and UAV.
+        match null_desc_for_props((11, 0)) {
+            Some(NullDesc::Srv(d)) => {
+                assert_eq!(d.Format, DXGI_FORMAT_R32_TYPELESS);
+                assert_eq!(d.ViewDimension, D3D12_SRV_DIMENSION_BUFFER);
+                assert_eq!(
+                    d.Shader4ComponentMapping,
+                    D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING
+                );
+                // SAFETY: ViewDimension is BUFFER.
+                let b = unsafe { d.Anonymous.Buffer };
+                assert_eq!(b.Flags, D3D12_BUFFER_SRV_FLAG_RAW);
+                assert_eq!(b.StructureByteStride, 0);
+            }
+            other => panic!("expected raw buffer SRV, got {other:?}"),
+        }
+        match null_desc_for_props((11 | 0x1000, 0)) {
+            Some(NullDesc::Uav(d)) => {
+                assert_eq!(d.Format, DXGI_FORMAT_R32_TYPELESS);
+                assert_eq!(d.ViewDimension, D3D12_UAV_DIMENSION_BUFFER);
+                // SAFETY: ViewDimension is BUFFER.
+                let b = unsafe { d.Anonymous.Buffer };
+                assert_eq!(b.Flags, D3D12_BUFFER_UAV_FLAG_RAW);
+                assert_eq!(b.StructureByteStride, 0);
+            }
+            other => panic!("expected raw buffer UAV, got {other:?}"),
+        }
+
+        // Structured buffer SRV and UAV (with stride and 0-stride fallback).
+        match null_desc_for_props((12, 64)) {
+            Some(NullDesc::Srv(d)) => {
+                assert_eq!(d.Format, DXGI_FORMAT_UNKNOWN);
+                assert_eq!(d.ViewDimension, D3D12_SRV_DIMENSION_BUFFER);
+                // SAFETY: ViewDimension is BUFFER.
+                let b = unsafe { d.Anonymous.Buffer };
+                assert_eq!(b.StructureByteStride, 64);
+                assert_eq!(b.Flags, D3D12_BUFFER_SRV_FLAG_NONE);
+            }
+            other => panic!("expected structured buffer SRV, got {other:?}"),
+        }
+        match null_desc_for_props((12 | 0x1000, 0)) {
+            Some(NullDesc::Uav(d)) => {
+                assert_eq!(d.Format, DXGI_FORMAT_UNKNOWN);
+                // SAFETY: ViewDimension is BUFFER.
+                let b = unsafe { d.Anonymous.Buffer };
+                assert_eq!(b.StructureByteStride, 4);
+            }
+            other => panic!("expected structured buffer UAV, got {other:?}"),
+        }
+
+        // Typed buffers respect component type (F32, U32, I32).
+        for (p1, fmt) in [
+            (0x409, DXGI_FORMAT_R32_FLOAT),
+            (0x105, DXGI_FORMAT_R32_UINT),
+            (0x104, DXGI_FORMAT_R32_SINT),
+        ] {
+            match null_desc_for_props((10, p1)) {
+                Some(NullDesc::Srv(d)) => {
+                    assert_eq!(d.Format, fmt);
+                    assert_eq!(d.ViewDimension, D3D12_SRV_DIMENSION_BUFFER);
+                }
+                other => panic!("expected typed buffer SRV for {p1:#x}, got {other:?}"),
+            }
+            match null_desc_for_props((10 | 0x1000, p1)) {
+                Some(NullDesc::Uav(d)) => {
+                    assert_eq!(d.Format, fmt);
+                    assert_eq!(d.ViewDimension, D3D12_UAV_DIMENSION_BUFFER);
+                }
+                other => panic!("expected typed buffer UAV for {p1:#x}, got {other:?}"),
+            }
+        }
+
+        // Texture SRVs cover every dimension.
+        let srv_dims = [
+            (1, D3D12_SRV_DIMENSION_TEXTURE1D),
+            (2, D3D12_SRV_DIMENSION_TEXTURE2D),
+            (3, D3D12_SRV_DIMENSION_TEXTURE2DMS),
+            (4, D3D12_SRV_DIMENSION_TEXTURE3D),
+            (5, D3D12_SRV_DIMENSION_TEXTURECUBE),
+            (6, D3D12_SRV_DIMENSION_TEXTURE1DARRAY),
+            (7, D3D12_SRV_DIMENSION_TEXTURE2DARRAY),
+            (8, D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY),
+            (9, D3D12_SRV_DIMENSION_TEXTURECUBEARRAY),
+        ];
+        for (kind, dim) in srv_dims {
+            match null_desc_for_props((kind, 0x409)) {
+                Some(NullDesc::Srv(d)) => {
+                    assert_eq!(d.ViewDimension, dim);
+                    assert_eq!(d.Format, DXGI_FORMAT_R32_FLOAT);
+                    assert_eq!(
+                        d.Shader4ComponentMapping,
+                        D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING
+                    );
+                }
+                other => panic!("expected texture SRV for kind {kind}, got {other:?}"),
+            }
+        }
+
+        // Texture UAVs (including 3D WSize, 2D atomic uint, cube -> 2D array).
+        let uav_dims = [
+            (
+                1,
+                0x409,
+                D3D12_UAV_DIMENSION_TEXTURE1D,
+                DXGI_FORMAT_R32_FLOAT,
+            ),
+            (
+                2,
+                0x105,
+                D3D12_UAV_DIMENSION_TEXTURE2D,
+                DXGI_FORMAT_R32_UINT,
+            ),
+            (
+                4,
+                0x409,
+                D3D12_UAV_DIMENSION_TEXTURE3D,
+                DXGI_FORMAT_R32_FLOAT,
+            ),
+            (
+                6,
+                0x409,
+                D3D12_UAV_DIMENSION_TEXTURE1DARRAY,
+                DXGI_FORMAT_R32_FLOAT,
+            ),
+            (
+                7,
+                0x409,
+                D3D12_UAV_DIMENSION_TEXTURE2DARRAY,
+                DXGI_FORMAT_R32_FLOAT,
+            ),
+            (
+                5,
+                0x409,
+                D3D12_UAV_DIMENSION_TEXTURE2DARRAY,
+                DXGI_FORMAT_R32_FLOAT,
+            ),
+            (
+                9,
+                0x409,
+                D3D12_UAV_DIMENSION_TEXTURE2DARRAY,
+                DXGI_FORMAT_R32_FLOAT,
+            ),
+        ];
+        for (kind, p1, dim, fmt) in uav_dims {
+            match null_desc_for_props((kind | 0x1000, p1)) {
+                Some(NullDesc::Uav(d)) => {
+                    assert_eq!(d.ViewDimension, dim);
+                    assert_eq!(d.Format, fmt);
+                    if kind == 4 {
+                        // SAFETY: ViewDimension is TEXTURE3D.
+                        assert_eq!(unsafe { d.Anonymous.Texture3D.WSize }, 1);
+                    }
+                }
+                other => panic!("expected texture UAV for kind {kind}, got {other:?}"),
+            }
+        }
+
+        // CBV and unsupported kinds.
+        assert!(matches!(
+            null_desc_for_props((13, 0x1_0000)),
+            Some(NullDesc::Cbv)
+        ));
+        for bad in [
+            (0, 0),
+            (14, 0),
+            (3 | 0x1000, 0x409),
+            (8 | 0x1000, 0x409),
+            (13 | 0x1000, 0),
+        ] {
+            assert!(null_desc_for_props(bad).is_none(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn host_accepts_typed_null_descriptors_and_mirror_transitions() {
+        let Some(heap) = HostHeap::new(false, 4, 0) else {
+            return; // no host GPU
+        };
+        let Some(host) = host() else {
+            return;
+        };
+        let slot = heap.dynamic(1).unwrap();
+        let all = [
+            (1, 0x409),
+            (2, 0x409),
+            (3, 0x409),
+            (4, 0x409),
+            (5, 0x409),
+            (6, 0x409),
+            (7, 0x409),
+            (8, 0x409),
+            (9, 0x409),
+            (10, 0x409),
+            (11, 0),
+            (12, 16),
+            (13, 0x1_0000),
+            (1 | 0x1000, 0x409),
+            (2 | 0x1000, 0x105),
+            (4 | 0x1000, 0x409),
+            (6 | 0x1000, 0x409),
+            (7 | 0x1000, 0x409),
+            (10 | 0x1000, 0x104),
+            (11 | 0x1000, 0),
+            (12 | 0x1000, 32),
+        ];
+        for props in all {
+            let desc = null_desc_for_props(props).expect("valid props");
+            heap.make_typed_null(slot, &desc);
+        }
+        heap.release(slot, 1);
+
+        // Mirrored slot: empty -> typed null -> updated typed null -> real view.
+        let mut title = [0u32; 8];
+        let handle = title.as_mut_ptr() as u64;
+        assert!(
+            heap.mirror_for_draw(0, handle, Some((11 | 0x1000, 0)))
+                .is_none()
+        );
+        assert_eq!(
+            heap.made.lock().unwrap()[0],
+            SlotState::TypedNull(11 | 0x1000, 0)
+        );
+        assert!(
+            heap.mirror_for_draw(0, handle, Some((12 | 0x1000, 16)))
+                .is_none()
+        );
+        assert_eq!(
+            heap.made.lock().unwrap()[0],
+            SlotState::TypedNull(12 | 0x1000, 16)
+        );
+        // Out-of-bounds mirrored slot is ignored cleanly.
+        assert!(
+            heap.mirror_for_draw(heap.count(), handle, Some((11 | 0x1000, 0)))
+                .is_none()
+        );
+
+        // Writing a real view later still triggers `mirror` to make it.
+        super::super::create_cbv(std::ptr::null(), &[0x1000, 0, 256, 0], handle);
+        let view = heap.mirror_for_draw(0, handle, Some((13, 0x1_0000)));
+        assert_eq!(view, Some(View::Constant(0x1000, 256)));
+        assert!(matches!(heap.made.lock().unwrap()[0], SlotState::View(_)));
+
+        // SAFETY: live host device.
+        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+    }
+}
